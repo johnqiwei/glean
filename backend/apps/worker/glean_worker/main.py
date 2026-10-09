@@ -174,5 +174,5 @@ class WorkerSettings:
 
     # Worker settings
     max_jobs = 20
-    job_timeout = 300
+    job_timeout = 900
     keep_result = 3600
