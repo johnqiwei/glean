@@ -225,7 +225,10 @@ class DailyDigestService:
                     if digest_config.min_score is None or score >= digest_config.min_score:
                         scored_entries.append((entry, score))
 
-                scored_entries.sort(key=lambda x: (x[1], x[0].published_at or x[0].created_at), reverse=True)
+                def _sort_key(item: tuple[Entry, float]) -> tuple[float, Any]:
+                    return (item[1], item[0].published_at or item[0].created_at)
+
+                scored_entries.sort(key=_sort_key, reverse=True)
 
                 # Pick top N
                 selected = scored_entries[:digest_config.top_per_category]
@@ -245,11 +248,7 @@ class DailyDigestService:
                     # We also translate the title using DeepSeek for a fully Chinese report
                     title_zh = entry.title
                     try:
-                        title_prompt = f"请将以下文章英文标题翻译为中文，保持简洁专业，直接输出翻译结果，不要有任何其他解释：\n\n{entry.title}"
-                        translated_title = await lang_service._call_llm(
-                            "你是一个专业的翻译官，只需将文章标题翻译为中文。",
-                            title_prompt,
-                        )
+                        translated_title = await lang_service.translate_title(entry.title)
                         if translated_title:
                             title_zh = translated_title
                     except Exception:
@@ -318,6 +317,8 @@ class DailyDigestService:
                         )
                         for item in category_items:
                             item.feishu_message_id = feishu_msg_id
+                        self.db.add_all(category_items)
+                        await self.db.commit()
                         sent_items_to_save.extend(category_items)
                     except Exception as dispatch_err:
                         dispatch_failures += 1
@@ -326,9 +327,8 @@ class DailyDigestService:
                             extra={"category": category_name, "error": str(dispatch_err)},
                         )
 
-            # Persist items to database
+            # Update final run status
             if sent_items_to_save:
-                self.db.add_all(sent_items_to_save)
                 run.status = "partial_failed" if dispatch_failures else "sent"
             else:
                 run.status = "failed" if dispatch_failures else "sent"

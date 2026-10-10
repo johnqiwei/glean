@@ -36,7 +36,7 @@ async def _resolve_score_service(ctx: dict[str, Any], session: Any) -> Any:
         return SimpleScoreService(session)
 
 
-async def generate_daily_digest(ctx: dict[str, Any], user_id: str | None = None) -> dict[str, Any]:
+async def generate_daily_digest(ctx: dict[str, Any], user_id: str | None = None, **kwargs: Any) -> dict[str, Any]:
     """
     Worker task to generate and send daily digests.
     """
@@ -114,7 +114,7 @@ async def scheduled_daily_digest(ctx: dict[str, Any]) -> dict[str, Any]:
             was_locked = await redis.set(lock_key, "1", ex=90000, nx=True)
             if was_locked:
                 logger.info("Acquired daily lock, queueing digest job", extra={"user_id": uid, "date": local_date_str})
-                await redis.enqueue_job("generate_daily_digest", user_id=uid, _job_timeout=900)
+                await redis.enqueue_job("generate_daily_digest", user_id=uid)
                 triggered_users.append(uid)
             else:
                 logger.info("Daily digest already run for user today", extra={"user_id": uid, "date": local_date_str})

@@ -40,6 +40,7 @@ from .feed import (
     SubscriptionSyncResponse,
     UpdateSubscriptionRequest,
 )
+from .feishu import FeishuDigestMessage, FeishuDigestProcessResult, FeishuDigestSender
 from .folder import (
     FolderCreate,
     FolderMove,
@@ -58,7 +59,6 @@ from .tag import (
     TagWithCountsResponse,
 )
 from .user import UserResponse, UserUpdate
-from .feishu import FeishuDigestMessage, FeishuDigestProcessResult, FeishuDigestSender
 
 __all__ = [
     # API Token

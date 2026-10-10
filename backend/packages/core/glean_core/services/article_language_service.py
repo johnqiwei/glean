@@ -42,7 +42,7 @@ def clean_html_to_text(html: str | None) -> str:
     for a in soup.find_all("a"):
         href = a.get("href")
         text = a.get_text().strip()
-        if href and text and href != text and href.startswith(("http://", "https://")):
+        if isinstance(href, str) and text and href != text and href.startswith(("http://", "https://")):
             a.replace_with(f"{text} ({href})")
 
     # Get separator-based text
@@ -139,7 +139,7 @@ class ArticleLanguageService:
         # Resolve completion URL
         url = self.base_url.rstrip("/") + "/chat/completions"
 
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with httpx.AsyncClient(timeout=120.0) as client:
             try:
                 response = await client.post(url, json=payload, headers=headers)
                 response.raise_for_status()
@@ -191,6 +191,16 @@ class ArticleLanguageService:
         except Exception:
             logger.warning("Summarization failed, falling back to title", extra={"entry_id": entry.id})
             return entry.title
+
+    async def translate_title(self, title: str) -> str:
+        """
+        Translate an English title to Chinese.
+        """
+        prompt = f"请将以下文章英文标题翻译为中文，保持简洁专业，直接输出翻译结果，不要有任何其他解释：\n\n{title}"
+        return await self._call_llm(
+            "你是一个专业的翻译官，只需将文章标题翻译为中文。",
+            prompt,
+        )
 
     async def translate_fulltext_to_zh(self, entry: Entry) -> str:
         """

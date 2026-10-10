@@ -11,6 +11,7 @@ from typing import Any, cast
 from arq import cron
 from arq.connections import RedisSettings
 from arq.cron import CronJob
+from arq.worker import Function, func
 
 from glean_core import get_logger, init_logging
 from glean_database.session import init_database
@@ -34,7 +35,7 @@ init_logging()
 # Get logger instance
 logger = get_logger(__name__)
 
-TaskFunction = Callable[..., Awaitable[Any]]
+TaskFunction = Callable[..., Awaitable[Any]] | Function
 
 
 async def startup(ctx: dict[str, Any]) -> None:
@@ -85,8 +86,8 @@ async def startup(ctx: dict[str, Any]) -> None:
 
     # Dynamically log registered task functions
     logger.info("Registered task functions:")
-    for func in WorkerSettings.functions:
-        func_name = cast(str, getattr(func, "__name__", repr(func)))
+    for task_func in WorkerSettings.functions:
+        func_name = cast(str, getattr(task_func, "__name__", repr(task_func)))
         logger.info(f"  - {func_name}")
 
     # Dynamically log scheduled cron jobs
@@ -139,7 +140,7 @@ def get_oss_functions() -> list[TaskFunction]:
         # Subscription cleanup
         subscription_cleanup.cleanup_orphan_embeddings,
         # Daily digest tasks
-        daily_digest.generate_daily_digest,
+        func(daily_digest.generate_daily_digest, timeout=1800),
     ]
 
 
@@ -174,5 +175,5 @@ class WorkerSettings:
 
     # Worker settings
     max_jobs = 20
-    job_timeout = 900
+    job_timeout = 1800
     keep_result = 3600
