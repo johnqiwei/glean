@@ -86,6 +86,52 @@ def filter_detail_source_text(text: str, title: str | None = None) -> str:
     return "\n".join(kept_lines).strip()
 
 
+_SUMMARY_META_RE = re.compile(
+    r"我先|我再|截断|导语|不足以|请贴出|请把全文|核对原文|核对公开|核对这篇|"
+    r"补全报道|补全核心|无法据此|无法在不编造|只剩标题|材料只有|正文只有|"
+    r"现有材料只有|已有信息只有|再按字数|再按要求|再按你的|查找原文|打开原文|"
+    r"读取全文|读取完整"
+)
+
+
+_EXCERPT_CUTOFF_RE = re.compile(
+    r"(?:\.\.\.|…)\s*$|continue reading",
+    re.IGNORECASE,
+)
+
+
+def select_summary_source(summary: str | None, content: str | None, title: str) -> str:
+    """Choose the article text sent to the summarizer.
+
+    RSS summaries are often a cut-off lede. Prefer the stored full text when
+    the summary is short, ends in an ellipsis, or is much smaller than content.
+    """
+    summary_text = clean_html_to_text(summary)
+    content_text = clean_html_to_text(content)
+    summary_is_excerpt = (
+        not summary_text
+        or len(summary_text) < 400
+        or _EXCERPT_CUTOFF_RE.search(summary_text) is not None
+        or bool(content_text) and len(content_text) > len(summary_text) + 200
+    )
+    source = content_text if summary_is_excerpt and content_text else summary_text
+    if not source:
+        source = title
+    if len(source) > 6000:
+        source = source[:6000].rsplit(" ", 1)[0].rstrip()
+    return source
+
+
+def clean_summary_output(text: str) -> str:
+    """Drop agent planning and refusal narration from a summary reply."""
+    cleaned = text.strip()
+    cleaned = re.sub(r"^(摘要|总结)\s*[:：]\s*", "", cleaned)
+    sentences = [part.strip() for part in re.split(r"(?<=[。！？])|\n+", cleaned)]
+    kept = [sentence for sentence in sentences if sentence and not _SUMMARY_META_RE.search(sentence)]
+    result = "".join(kept).strip()
+    return re.sub(r"^(摘要|总结)\s*[:：]\s*", "", result)
+
+
 def _is_unrelated_detail_section(line: str) -> bool:
     heading = line.strip().strip("#:：- ")
     if not heading or len(heading) > 80:
@@ -153,38 +199,24 @@ class ArticleLanguageService:
     async def summarize_to_zh(self, entry: Entry) -> str:
         """
         Generate a Chinese summary for a feed entry.
-        Prioritizes entry.summary, then entry.content, and falls back to entry.title.
-        Target length is 120-200 characters.
+        Uses the full stored article when the RSS summary is only a lede.
         """
-        # Determine source text
-        source_text = ""
-        if entry.summary:
-            source_text = clean_html_to_text(entry.summary)
-
-        # If summary is too short or empty, use content
-        if len(source_text) < 100 and entry.content:
-            source_text = clean_html_to_text(entry.content)
-
-        if not source_text:
-            source_text = entry.title
-
-        # Limit source text length sent to summarizer to avoid huge token usage
-        if len(source_text) > 6000:
-            source_text = source_text[:6000] + "\n...(Text truncated)..."
+        source_text = select_summary_source(entry.summary, entry.content, entry.title)
 
         system_prompt = (
             "你是一个专业的新闻编辑和摘要生成助手。请阅读以下文章，并为其生成一段简明扼要的中文摘要。\n"
             "要求：\n"
-            "1. 语言简练、客观，不要出现“这篇文章讨论了”、“摘要如下”等废话。\n"
-            "2. 长度严格控制在 120-200 个中文字符之间。\n"
-            "3. 突出文章的核心事实、核心论点以及结论。"
+            "1. 只输出摘要正文。不要描述你的步骤，不要以“摘要：”开头。\n"
+            "2. 语言简练、客观，不要出现“这篇文章讨论了”、“摘要如下”等废话。\n"
+            "3. 材料可能只有导语。只根据给定文字写已有事实，不要提截断，不要要求补充原文，不要编造材料里没有的内容。\n"
+            "4. 材料充足时控制在 120-200 个中文字符；材料很短时可以更短。\n"
+            "5. 突出文章的核心事实、核心论点以及结论。"
         )
 
         user_prompt = f"标题: {entry.title}\n\n内容:\n{source_text}"
 
         try:
-            summary = await self._call_llm(system_prompt, user_prompt)
-            # Basic validation
+            summary = clean_summary_output(await self._call_llm(system_prompt, user_prompt))
             if summary:
                 return summary
             return entry.title

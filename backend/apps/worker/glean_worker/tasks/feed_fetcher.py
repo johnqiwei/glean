@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from arq import Retry
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from glean_core import get_logger
@@ -115,12 +115,15 @@ async def fetch_feed_task(ctx: dict[str, Any], feed_id: str) -> dict[str, str | 
             latest_entry_time = feed.last_entry_at
 
             for parsed_entry in parsed_feed.entries:
-                # Check if entry already exists
+                # Check if entry already exists by guid or url
+                conditions = [Entry.guid == parsed_entry.guid]
+                if parsed_entry.url:
+                    conditions.append(Entry.url == parsed_entry.url)
                 stmt = select(Entry).where(
-                    Entry.feed_id == feed.id, Entry.guid == parsed_entry.guid
-                )
+                    Entry.feed_id == feed.id, or_(*conditions)
+                ).limit(1)
                 result = await session.execute(stmt)
-                existing_entry = result.scalar_one_or_none()
+                existing_entry = result.scalars().first()
 
                 if existing_entry:
                     continue

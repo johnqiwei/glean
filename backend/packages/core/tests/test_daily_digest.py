@@ -10,10 +10,51 @@ from glean_core.schemas.config import DigestConfig
 from glean_core.services.article_language_service import (
     ArticleLanguageService,
     clean_html_to_text,
+    clean_summary_output,
     filter_detail_source_text,
+    select_summary_source,
 )
-from glean_core.services.daily_digest_service import DailyDigestService
+from glean_core.services.daily_digest_service import (
+    DailyDigestService,
+    is_similar_story,
+    normalize_digest_title,
+    normalize_digest_url,
+)
 from glean_database.models import Entry, Feed, Folder, Subscription, User
+
+
+def test_select_summary_source_uses_full_text_when_rss_lede_is_cut_off():
+    lede = "In this article, you will learn how to evaluate LLM applications and..."
+    article = "In this article, you will learn how to evaluate LLM applications. " + ("Full section. " * 40)
+
+    source = select_summary_source(lede, f"<p>{article}</p>", "Evaluating RAG")
+
+    assert "Full section." in source
+    assert not source.endswith("...")
+    assert "Text truncated" not in source
+
+
+def test_clean_summary_output_drops_agent_narration():
+    raw = (
+        "材料只有导语，我先核对原文再写摘要。"
+        "ArtCraft借助人工智能，将Photoshop改写为可公开获取源代码的软件。"
+        "核心事实是，该公司用AI复刻Photoshop并改为开源。"
+    )
+
+    assert clean_summary_output(raw) == (
+        "ArtCraft借助人工智能，将Photoshop改写为可公开获取源代码的软件。"
+        "核心事实是，该公司用AI复刻Photoshop并改为开源。"
+    )
+
+
+def test_clean_summary_output_drops_refusal():
+    raw = (
+        "正文在 “evaluating RAG systems and...” 处截断，只剩标题和一句导语，"
+        "无法据此写出 120–200 字、且包含核心事实与结论的摘要。\n"
+        "请贴出全文（或至少各节要点），再按你的字数要求生成摘要。"
+    )
+
+    assert clean_summary_output(raw) == ""
 
 
 def test_clean_html_to_text():
@@ -173,3 +214,36 @@ async def test_daily_digest_service_classification(db_session):
 
     assert "Unclassified" in categories
     assert feed3.id in categories["Unclassified"]
+
+
+def test_normalize_digest_url():
+    url1 = "https://www.bbc.co.uk/news/articles/cqn4e2py48kwo?at_medium=RSS&at_campaign=rss"
+    url2 = "https://www.bbc.co.uk/news/articles/cqn4e2py48kwo#0"
+    url3 = "https://www.bbc.co.uk/news/articles/cqn4e2py48kwo#1"
+    url4 = "https://www.bbc.co.uk/news/articles/cqn4e2py48kwo/?utm_source=twitter&utm_medium=social"
+
+    n1 = normalize_digest_url(url1)
+    n2 = normalize_digest_url(url2)
+    n3 = normalize_digest_url(url3)
+    n4 = normalize_digest_url(url4)
+
+    assert n1 == "https://www.bbc.co.uk/news/articles/cqn4e2py48kwo"
+    assert n1 == n2 == n3 == n4
+
+
+def test_is_similar_story_dedup():
+    t1 = "Iran targets US military base in Bahrain with drone attack"
+    t2 = "Iran targets US military base in Bahrain with drone attack - BBC News"
+    assert is_similar_story(t1, t2) is True
+
+    zh1 = "伊朗对美国驻巴林军事基地发动无人机袭击"
+    zh2 = "伊朗对美军驻巴林军事基地发动无人机袭击"
+    assert is_similar_story(zh1, zh2) is True
+
+    summit1 = "Trump, Putin and Xi plan historic joint meeting in China next week, White House says"
+    summit2 = "White House says Trump, Putin and Xi plan historic summit in China"
+    assert is_similar_story(summit1, summit2) is True
+
+    unrelated = "SpaceX launches new satellite constellation"
+    assert is_similar_story(t1, unrelated) is False
+

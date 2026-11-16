@@ -6,7 +6,9 @@ summarization, database recording, and dispatching to Feishu.
 """
 
 from datetime import UTC, datetime, timedelta
+import re
 from typing import Any
+import urllib.parse
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,6 +29,60 @@ from glean_database.models import (
 )
 
 logger = get_logger(__name__)
+
+
+def normalize_digest_url(url: str) -> str:
+    """Normalize article URL by stripping tracking queries and fragments."""
+    if not url:
+        return ""
+    parsed = urllib.parse.urlsplit(url.strip())
+    clean_query = ""
+    if parsed.query:
+        params = [
+            p for p in parsed.query.split("&")
+            if not p.lower().startswith("utm_")
+            and not p.lower().startswith("at_")
+            and not p.lower().startswith("oc=")
+        ]
+        clean_query = "&".join(params)
+    return parsed._replace(query=clean_query, fragment="").geturl().rstrip("/")
+
+
+def normalize_digest_title(title: str) -> str:
+    """Clean and normalize title for similarity comparison."""
+    cleaned = (title or "").lower()
+    cleaned = re.sub(r"\s+-\s+.*$", "", cleaned)
+    cleaned = re.sub(r"\s*\|.*$", "", cleaned)
+    cleaned = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def is_similar_story(t1: str, t2: str, threshold: float = 0.50) -> bool:
+    """Check if two titles represent the same news story."""
+    c1 = normalize_digest_title(t1)
+    c2 = normalize_digest_title(t2)
+    if not c1 or not c2:
+        return False
+    if c1 == c2:
+        return True
+
+    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", c1) or re.search(r"[\u4e00-\u9fff]", c2))
+    if has_cjk:
+        ng1 = {c1.replace(" ", "")[i : i + 2] for i in range(max(len(c1.replace(" ", "")) - 1, 1))}
+        ng2 = {c2.replace(" ", "")[i : i + 2] for i in range(max(len(c2.replace(" ", "")) - 1, 1))}
+        if not ng1 or not ng2:
+            return False
+        return (len(ng1 & ng2) / max(min(len(ng1), len(ng2)), 1)) >= threshold
+
+    s1 = set(c1.split())
+    s2 = set(c2.split())
+    if not s1 or not s2:
+        return False
+    inter = s1 & s2
+    if not inter:
+        return False
+    overlap = len(inter) / max(min(len(s1), len(s2)), 1)
+    return overlap >= threshold
 
 
 class DailyDigestService:
@@ -159,6 +215,20 @@ class DailyDigestService:
                 DigestItem.created_at >= lookback_limit,
             )
 
+            # Query previously sent entries to exclude by normalized URL
+            sent_urls_stmt = (
+                select(Entry.url)
+                .join(DigestItem, DigestItem.entry_id == Entry.id)
+                .where(
+                    DigestItem.user_id == user_id,
+                    DigestItem.created_at >= lookback_limit,
+                )
+            )
+            sent_urls_res = await self.db.execute(sent_urls_stmt)
+            sent_urls: set[str] = {
+                normalize_digest_url(row[0]) for row in sent_urls_res.all() if row[0]
+            }
+
             # Helper objects
             lang_service = ArticleLanguageService(digest_config)
             feishu_client = FeishuBotClient(feishu_config)
@@ -166,6 +236,10 @@ class DailyDigestService:
             sent_items_to_save: list[DigestItem] = []
             dispatch_failures = 0
             code_counter = 1
+
+            # Track URLs and titles selected across all categories in this digest run
+            seen_urls_in_run: set[str] = set()
+            seen_titles_in_run: list[str] = []
 
             for category_name, feed_ids in category_to_feeds.items():
                 logger.info(
@@ -230,8 +304,39 @@ class DailyDigestService:
 
                 scored_entries.sort(key=_sort_key, reverse=True)
 
-                # Pick top N
-                selected = scored_entries[:digest_config.top_per_category]
+                # Pick top N non-duplicate candidates
+                selected: list[tuple[Entry, float]] = []
+                for entry, score in scored_entries:
+                    if len(selected) >= digest_config.top_per_category:
+                        break
+
+                    norm_url = normalize_digest_url(entry.url)
+                    if norm_url:
+                        if norm_url in sent_urls:
+                            logger.info(
+                                "Skipping candidate already sent in recent digest window",
+                                extra={"entry_id": entry.id, "url": entry.url, "title": entry.title},
+                            )
+                            continue
+                        if norm_url in seen_urls_in_run:
+                            logger.info(
+                                "Skipping candidate with duplicate URL in this digest run",
+                                extra={"entry_id": entry.id, "url": entry.url, "title": entry.title},
+                            )
+                            continue
+
+                    if any(is_similar_story(entry.title, past_title) for past_title in seen_titles_in_run):
+                        logger.info(
+                            "Skipping candidate with duplicate story/title in this digest run",
+                            extra={"entry_id": entry.id, "title": entry.title},
+                        )
+                        continue
+
+                    selected.append((entry, score))
+                    if norm_url:
+                        seen_urls_in_run.add(norm_url)
+                    seen_titles_in_run.append(entry.title)
+
                 if not selected:
                     continue
 
