@@ -28,6 +28,10 @@ async def _resolve_score_service(ctx: dict[str, Any], session: Any) -> Any:
     ):
         try:
             from glean_vector.services.score_service import ScoreService
+            # A restarted worker may run the digest before its first embedding job.
+            if not milvus_client.load_existing_collections():
+                logger.warning("Missing vector collections, using affinity scoring")
+                return SimpleScoreService(session)
             return ScoreService(db_session=session, milvus_client=milvus_client)
         except Exception as e:
             logger.warning("Failed to initialize vector ScoreService, falling back to SimpleScoreService", extra={"error": str(e)})

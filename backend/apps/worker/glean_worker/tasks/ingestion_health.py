@@ -1,6 +1,7 @@
 """Read-only ingestion and delivery checks for the worker log and Redis."""
 
 import json
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -54,24 +55,42 @@ async def check_ingestion(ctx: dict[str, Any]) -> dict[str, Any]:
         ).one()
         config = await TypedConfigService(session).get(DigestConfig)
         missing = 0
+        delivery = {}
         if config.enabled and config.user_ids:
             local = now.astimezone(ZoneInfo(config.timezone))
             due = local.replace(hour=config.daily_hour, minute=0, second=0, microsecond=0)
             if local < due + timedelta(minutes=45):
                 due -= timedelta(days=1)
             delivered = (
-                await session.scalars(
-                    select(DigestRun.user_id)
+                await session.execute(
+                    select(
+                        DigestRun.user_id,
+                        DigestRun.id,
+                        DigestItem.category_name,
+                        Entry.feed_id,
+                        DigestItem.feishu_message_id,
+                    )
                     .join(DigestItem, DigestItem.run_id == DigestRun.id)
+                    .join(Entry, Entry.id == DigestItem.entry_id)
                     .where(
+                        DigestRun.user_id.in_(config.user_ids),
                         DigestRun.created_at >= due,
                         DigestRun.created_at < due + timedelta(days=1),
                         DigestRun.status == "sent",
                         DigestItem.feishu_message_id.is_not(None),
+                        DigestItem.feishu_message_id != "",
                     )
                 )
             ).all()
-            missing = len(set(config.user_ids) - set(delivered))
+            missing = len(set(config.user_ids) - {r[0] for r in delivered})
+            counts = Counter((r[1], r[2], r[3]) for r in delivered)
+            delivery = {
+                "date": due.date().isoformat(),
+                "items": len(delivered),
+                "messages": len({r[4] for r in delivered}),
+                "sources": len({r[3] for r in delivered}),
+                "max_same_feed_per_category": max(counts.values(), default=0),
+            }
         report = {
             "checked_at": now.isoformat(),
             "subscribed": len(subscribed),
@@ -84,6 +103,7 @@ async def check_ingestion(ctx: dict[str, Any]) -> dict[str, Any]:
             "overdue": stale,
             "failed": failed,
             "unconfirmed_digests": missing,
+            "delivery": delivery,
         }
     log = logger.warning if missing or stale or failed or fresh < len(subscribed) else logger.info
     log(f"Glean ingestion health: {report}")

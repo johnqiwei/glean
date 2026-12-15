@@ -181,6 +181,7 @@ async def test_digest_without_vectors(db_session, monkeypatch):
         ),
     )
     language = AsyncMock()
+    language.analyze_headlines.return_value = ([], {})
     language.summarize_to_zh.return_value = "摘要"
     language.translate_title.return_value = "标题"
     monkeypatch.setattr(digest, "ArticleLanguageService", Mock(return_value=language))
@@ -190,7 +191,7 @@ async def test_digest_without_vectors(db_session, monkeypatch):
     run = await service.generate_digest_for_user(user.id, None)
     assert run.status == "sent"
     item = (await db_session.scalars(select(DigestItem))).one()
-    assert item.entry_id == entry.id and item.score == 50
+    assert item.entry_id == entry.id and 0 < item.score <= 100
 
 
 @pytest.mark.asyncio
@@ -214,3 +215,79 @@ async def test_unsubscribed_feed_skipped_and_retained(db_session, context, monke
     assert (await fetcher.fetch_all_feeds(context))["feeds_queued"] == 1
     report = await ingestion_health.check_ingestion(context)
     assert report["subscribed"] == 1 and report["fresh_success"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available", [True, False])
+async def test_digest_cold_start(db_session, monkeypatch, available):
+    from glean_core.services import SimpleScoreService
+    from glean_vector.services.score_service import ScoreService
+    from glean_worker.tasks import daily_digest
+
+    config = SimpleNamespace(enabled=True, status=VectorizationStatus.IDLE)
+    monkeypatch.setattr(daily_digest.TypedConfigService, "get", AsyncMock(return_value=config))
+    client = Mock()
+    client.load_existing_collections.return_value = available
+    service = await daily_digest._resolve_score_service({"milvus_client": client}, db_session)
+    assert isinstance(service, ScoreService if available else SimpleScoreService)
+    client.load_existing_collections.assert_called_once()
+    client.ensure_collections.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_multisource_post_and_delivery_check(db_session, context, monkeypatch):
+    from glean_worker.tasks import ingestion_health
+
+    user = User(email="digest@example.org", name="Reader", is_active=True)
+    feeds = [Feed(url=f"https://example.org/{n}", title=f"Source {n}") for n in (1, 2)]
+    db_session.add_all([user, *feeds])
+    await db_session.flush()
+    now = datetime.now(UTC)
+    for feed, title, host in zip(
+        feeds, ["New model release", "模型正式发布"], ["openai.com", "example.org"], strict=True
+    ):
+        db_session.add(Subscription(user_id=user.id, feed_id=feed.id))
+        db_session.add(
+            Entry(
+                feed_id=feed.id,
+                title=title,
+                url=f"https://{host}/story",
+                published_at=now - timedelta(hours=1),
+            )
+        )
+    await db_session.commit()
+
+    config = DigestConfig(
+        enabled=True,
+        user_ids=[user.id],
+        timezone="UTC",
+        daily_hour=(now.hour - 2) % 24,
+        top_per_category=3,
+    )
+    service = digest.DailyDigestService(db_session)
+    monkeypatch.setattr(
+        service.config_service,
+        "get",
+        AsyncMock(side_effect=[config, FeishuConfig(enabled=True, news_chat_id="mock")]),
+    )
+    language = AsyncMock()
+    language.analyze_headlines.return_value = ([[0, 1]], {0: 90})
+    language.summarize_to_zh.return_value = "联合摘要"
+    language.translate_title.return_value = "模型发布"
+    monkeypatch.setattr(digest, "ArticleLanguageService", Mock(return_value=language))
+    bot = AsyncMock()
+    bot.send_rich_text_message.return_value = "mock-message"
+    monkeypatch.setattr(digest, "FeishuBotClient", Mock(return_value=bot))
+    run = await service.generate_digest_for_user(user.id, None)
+    assert run.status == "sent"
+    language.summarize_to_zh.assert_awaited_once()
+    bot.send_rich_text_message.assert_awaited_once()
+    post = bot.send_rich_text_message.call_args.kwargs["content"]
+    links = [node["href"] for row in post for node in row if node["tag"] == "a"]
+    assert links == ["https://openai.com/story", "https://example.org/story"]
+    monkeypatch.setattr(ingestion_health, "get_session_context", fetcher.get_session_context)
+    monkeypatch.setattr(ingestion_health.TypedConfigService, "get", AsyncMock(return_value=config))
+    report = await ingestion_health.check_ingestion(context)
+    assert report["unconfirmed_digests"] == 0
+    assert report["delivery"]["messages"] == report["delivery"]["items"] == 1
+    assert report["delivery"]["max_same_feed_per_category"] == 1

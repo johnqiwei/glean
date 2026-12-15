@@ -448,6 +448,12 @@ class MilvusClient:
         # Milvus error code 100 = collection not found
         return e.code == 100 or "collection not found" in str(e).lower()
 
+    def load_existing_collections(self) -> bool:
+        """Attach to existing indexes for scoring without creating or rebuilding them."""
+        self._refresh_entries_collection()
+        self._refresh_prefs_collection()
+        return self._entries_collection is not None and self._prefs_collection is not None
+
     def _refresh_entries_collection(self) -> None:
         """
         Refresh the entries collection reference.
