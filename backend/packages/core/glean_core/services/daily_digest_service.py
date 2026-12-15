@@ -204,7 +204,13 @@ class DailyDigestService:
                 )
 
                 # Fetch entry candidates
-                stmt = select(Entry, Feed.title.label("feed_title")).join(Feed, Entry.feed_id == Feed.id).outerjoin(
+                feed_label = func.coalesce(
+                    func.nullif(func.trim(Subscription.custom_title), ""), Feed.title, Feed.url
+                ).label("feed_title")
+                stmt = select(Entry, feed_label).join(Feed, Entry.feed_id == Feed.id).join(
+                    Subscription,
+                    (Subscription.feed_id == Feed.id) & (Subscription.user_id == user_id),
+                ).outerjoin(
                     UserEntry,
                     (Entry.id == UserEntry.entry_id) & (UserEntry.user_id == user_id),
                 ).where(

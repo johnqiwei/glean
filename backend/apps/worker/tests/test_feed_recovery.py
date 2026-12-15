@@ -235,18 +235,27 @@ async def test_digest_cold_start(db_session, monkeypatch, available):
 
 
 @pytest.mark.asyncio
-async def test_multisource_post_and_delivery_check(db_session, context, monkeypatch):
+@pytest.mark.parametrize("use_alias", [False, True])
+async def test_multisource_post_and_delivery_check(db_session, context, monkeypatch, use_alias):
     from glean_worker.tasks import ingestion_health
 
     user = User(email="digest@example.org", name="Reader", is_active=True)
     feeds = [Feed(url=f"https://example.org/{n}", title=f"Source {n}") for n in (1, 2)]
-    db_session.add_all([user, *feeds])
+    other = User(email="other@example.org", name="Other", is_active=True)
+    db_session.add_all([user, other, *feeds])
     await db_session.flush()
     now = datetime.now(UTC)
     for feed, title, host in zip(
         feeds, ["New model release", "模型正式发布"], ["openai.com", "example.org"], strict=True
     ):
-        db_session.add(Subscription(user_id=user.id, feed_id=feed.id))
+        db_session.add(Subscription(user_id=other.id, feed_id=feed.id, custom_title="Private"))
+        db_session.add(
+            Subscription(
+                user_id=user.id,
+                feed_id=feed.id,
+                custom_title=f"Alias {feed.title}" if use_alias else "  ",
+            )
+        )
         db_session.add(
             Entry(
                 feed_id=feed.id,
@@ -285,6 +294,10 @@ async def test_multisource_post_and_delivery_check(db_session, context, monkeypa
     post = bot.send_rich_text_message.call_args.kwargs["content"]
     links = [node["href"] for row in post for node in row if node["tag"] == "a"]
     assert links == ["https://openai.com/story", "https://example.org/story"]
+    labels = "".join(node["text"] for row in post for node in row)
+    prefix = "Alias " if use_alias else ""
+    assert f"来源：{prefix}Source 1" in labels and f"相关报道：{prefix}Source 2" in labels
+    assert "Private" not in labels
     monkeypatch.setattr(ingestion_health, "get_session_context", fetcher.get_session_context)
     monkeypatch.setattr(ingestion_health.TypedConfigService, "get", AsyncMock(return_value=config))
     report = await ingestion_health.check_ingestion(context)
