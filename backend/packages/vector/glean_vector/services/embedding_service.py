@@ -101,7 +101,12 @@ class EmbeddingService:
             True if successful, False otherwise
         """
         # Get entry from database
-        result = await self.db.execute(select(Entry).where(Entry.id == entry_id))
+        result = await self.db.execute(
+            select(Entry)
+            .where(Entry.id == entry_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         entry = result.scalar_one_or_none()
 
         if not entry:
@@ -142,7 +147,7 @@ class EmbeddingService:
                 published_at=entry.published_at,
                 language=language,
                 word_count=word_count,
-                author=entry.author or "",
+                author=(entry.author or "").encode("utf-8")[:200].decode("utf-8", errors="ignore"),
             )
 
             # Update entry status

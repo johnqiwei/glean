@@ -5,10 +5,10 @@ Orchestrates candidate retrieval, real-time preference scoring,
 summarization, database recording, and dispatching to Feishu.
 """
 
-from datetime import UTC, datetime, timedelta
 import re
-from typing import Any
 import urllib.parse
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -253,7 +253,6 @@ class DailyDigestService:
                     (Entry.id == UserEntry.entry_id) & (UserEntry.user_id == user_id),
                 ).where(
                     Entry.feed_id.in_(feed_ids),
-                    Entry.embedding_status == "done",
                     ~Entry.id.in_(sent_subq),
                 )
 
@@ -265,7 +264,8 @@ class DailyDigestService:
                 if digest_config.exclude_read_entries:
                     stmt = stmt.where((UserEntry.is_read.is_(False)) | (UserEntry.is_read.is_(None)))
 
-                # Limit initial candidates for scoring
+                # Keep recent unembedded articles eligible during an outage.
+                # ScoreService uses its neutral score for missing vectors.
                 stmt = stmt.order_by(published_col.desc()).limit(digest_config.candidate_limit_per_category)
 
                 res = await self.db.execute(stmt)

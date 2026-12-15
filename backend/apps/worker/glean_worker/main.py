@@ -149,6 +149,7 @@ def get_oss_cron_jobs() -> list[CronJob]:
     return [
         # Feed fetch (every 15 minutes)
         cron(feed_fetcher.scheduled_fetch, minute={0, 15, 30, 45}),
+        cron(embedding_worker.recover_pending_embeddings, minute={7, 22, 37, 52}),
         # Read-later cleanup (hourly at minute 0)
         cron(cleanup.scheduled_cleanup, minute=0),
         # Scheduled daily news digest (hourly)

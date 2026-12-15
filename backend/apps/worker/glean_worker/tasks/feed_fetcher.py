@@ -7,7 +7,6 @@ Background tasks for fetching and parsing RSS feeds.
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from arq import Retry
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -111,7 +110,7 @@ async def fetch_feed_task(ctx: dict[str, Any], feed_id: str) -> dict[str, str | 
                 feed.last_modified = cache_headers["last-modified"]
 
             # Process entries
-            new_entries = 0
+            entry_ids: list[str] = []
             latest_entry_time = feed.last_entry_at
 
             for parsed_entry in parsed_feed.entries:
@@ -180,23 +179,15 @@ async def fetch_feed_task(ctx: dict[str, Any], feed_id: str) -> dict[str, str | 
                     feed_id=feed.id,
                     guid=parsed_entry.guid,
                     url=parsed_entry.url,
-                    title=parsed_entry.title,
-                    author=parsed_entry.author,
+                    title=parsed_entry.title[:1000],
+                    author=parsed_entry.author[:200] if parsed_entry.author else None,
                     content=entry_content,
                     summary=parsed_entry.summary,
                     published_at=parsed_entry.published_at,
                 )
                 session.add(entry)
                 await session.flush()  # Get entry ID
-                new_entries += 1
-
-                # M3: Queue embedding task for new entry (only if vectorization enabled)
-                if ctx.get("milvus_client") and await _is_vectorization_enabled(session):
-                    await ctx["redis"].enqueue_job("generate_entry_embedding", entry.id)
-                    logger.debug(
-                        "Queued embedding task for entry",
-                        extra={"feed_id": feed_id, "entry_id": entry.id},
-                    )
+                entry_ids.append(entry.id)
 
                 # Track latest entry time
                 if parsed_entry.published_at and (
@@ -211,35 +202,24 @@ async def fetch_feed_task(ctx: dict[str, Any], feed_id: str) -> dict[str, str | 
             # Schedule next fetch (15 minutes from now)
             feed.next_fetch_at = datetime.now(UTC) + timedelta(minutes=15)
 
-            logger.info(
-                "Successfully fetched feed",
-                extra={
-                    "feed_id": feed_id,
-                    "url": feed.url,
-                    "new_entries": new_entries,
-                    "total_entries": len(parsed_feed.entries),
-                },
-            )
-            return {
-                "status": "success",
-                "feed_id": feed_id,
-                "new_entries": new_entries,
-                "total_entries": len(parsed_feed.entries),
-            }
+            enqueue = bool(
+                entry_ids and ctx.get("milvus_client")
+            ) and await _is_vectorization_enabled(session)
 
         except Exception as e:
             logger.exception(
                 "Failed to fetch feed",
                 extra={"feed_id": feed_id},
             )
-            # Update feed error status
+            # Discard partial inserts and cache headers before recording the error.
+            await session.rollback()
             stmt = select(Feed).where(Feed.id == feed_id)
             result = await session.execute(stmt)
             feed = result.scalar_one_or_none()
 
             if feed:
                 feed.error_count += 1
-                feed.fetch_error_message = str(e)
+                feed.fetch_error_message = str(e)[:1000]
                 feed.last_fetched_at = datetime.now(UTC)
 
                 # Disable feed after 10 consecutive errors
@@ -263,9 +243,27 @@ async def fetch_feed_task(ctx: dict[str, Any], feed_id: str) -> dict[str, str | 
                     },
                 )
 
-            # Retry the task
-            logger.info("Retrying task in 5 minutes", extra={"feed_id": feed_id})
-            raise Retry(defer=timedelta(minutes=5)) from None
+            # Exit normally so the scheduler can see the committed backoff.
+            return {"status": "error", "feed_id": feed_id}
+
+    # get_session_context has committed the entire feed. A queue outage must
+    # leave these rows pending for recovery, not roll back the feed.
+    if enqueue:
+        for entry_id in entry_ids:
+            try:
+                await ctx["redis"].enqueue_job("generate_entry_embedding", entry_id)
+            except Exception:
+                logger.exception(
+                    "Embedding enqueue failed; recovery will retry", extra={"feed_id": feed_id}
+                )
+                break
+
+    return {
+        "status": "success",
+        "feed_id": feed_id,
+        "new_entries": len(entry_ids),
+        "total_entries": len(parsed_feed.entries),
+    }
 
 
 async def fetch_all_feeds(ctx: dict[str, Any]) -> dict[str, int]:

@@ -1,12 +1,16 @@
 """Embedding generation worker tasks."""
 
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from arq import Retry
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from glean_core import get_logger
 from glean_core.schemas.config import EmbeddingConfig, VectorizationStatus
 from glean_core.services import TypedConfigService
+from glean_database.models import Entry
 from glean_database.session import get_session_context
 from glean_vector.clients.embedding_client import EmbeddingClient
 from glean_vector.clients.milvus_client import MilvusClient
@@ -91,6 +95,41 @@ async def _reset_error_count(session: AsyncSession) -> None:
         await config_service.update(EmbeddingConfig, error_count=0)
 
 
+async def recover_pending_embeddings(ctx: dict[str, Any], limit: int = 40) -> dict[str, int]:
+    """Recover missed dispatches, leaving fresh jobs and full rebuilds alone."""
+    if not ctx.get("milvus_client"):
+        logger.warning("Embedding recovery skipped: Milvus unavailable")
+        return {"queued": 0}
+
+    now = datetime.now(UTC)
+    async with get_session_context() as session:
+        enabled, config = await _check_vectorization_enabled(session)
+        if not enabled or config.status != VectorizationStatus.IDLE:
+            return {"queued": 0}
+        ids = (
+            await session.scalars(
+                select(Entry.id)
+                .where(
+                    Entry.embedding_status == "pending",
+                    Entry.created_at >= now - timedelta(days=14),
+                    Entry.created_at < now - timedelta(minutes=5),
+                )
+                .order_by(Entry.created_at.desc(), Entry.id)
+                .limit(limit)
+            )
+        ).all()
+
+    queued = 0
+    for entry_id in ids:
+        job = await ctx["redis"].enqueue_job(
+            "generate_entry_embedding", entry_id, _job_id=f"recover:{entry_id}"
+        )
+        queued += int(job is not None)
+    if ids:
+        logger.warning(f"Embedding recovery: {len(ids)} pending in batch, {queued} queued")
+    return {"queued": queued}
+
+
 async def generate_entry_embedding(ctx: dict[str, Any], entry_id: str) -> dict[str, Any]:
     """
     Generate embedding for a single entry.
@@ -134,19 +173,25 @@ async def generate_entry_embedding(ctx: dict[str, Any], entry_id: str) -> dict[s
                 # Reset error count on success
                 await _reset_error_count(session)
 
-            return {"success": success, "entry_id": entry_id}
-
         except Exception as e:
             error_msg = str(e)
             logger.error(
                 f"Failed to generate embedding for entry {entry_id}: {error_msg}",
                 exc_info=True,  # Include full traceback
             )
+            await session.rollback()
             await _handle_embedding_error(session, e)
-            raise
-
+            success = False
         finally:
             await embedding_client.close()
+
+    # Raise Retry only after committing the failure state and breaker counters.
+    attempt = ctx.get("job_try", 1)
+    if not success:
+        if attempt < 3:
+            raise Retry(defer=60 * attempt)
+        logger.error(f"Embedding failed after {attempt} attempts for entry {entry_id}")
+    return {"success": success, "entry_id": entry_id}
 
 
 async def batch_generate_embeddings(ctx: dict[str, Any], limit: int = 100) -> dict[str, int | str]:
