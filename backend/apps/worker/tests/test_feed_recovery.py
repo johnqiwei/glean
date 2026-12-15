@@ -57,6 +57,11 @@ async def test_fetch_transaction(db_session, context, monkeypatch, mode):
     db_session.add(feed)
     await db_session.commit()
     feed_id = feed.id
+    user = User(email="reader@example.org", name="Reader", is_active=True)
+    db_session.add(user)
+    await db_session.flush()
+    db_session.add(Subscription(user_id=user.id, feed_id=feed_id))
+    await db_session.commit()
     articles = [article(1), article(2)]
     if mode == "flush_error":
         articles[1].guid = "x" * 501
@@ -186,3 +191,26 @@ async def test_digest_without_vectors(db_session, monkeypatch):
     assert run.status == "sent"
     item = (await db_session.scalars(select(DigestItem))).one()
     assert item.entry_id == entry.id and item.score == 50
+
+
+@pytest.mark.asyncio
+async def test_unsubscribed_feed_skipped_and_retained(db_session, context, monkeypatch):
+    from glean_worker.tasks import ingestion_health
+
+    monkeypatch.setattr(ingestion_health, "get_session_context", fetcher.get_session_context)
+    monkeypatch.setattr(fetcher, "fetch_feed", AsyncMock())
+    feed = Feed(url="https://example.org/orphan")
+    db_session.add(feed)
+    await db_session.commit()
+    assert (await fetcher.fetch_all_feeds(context))["feeds_queued"] == 0
+    assert (await fetcher.fetch_feed_task(context, feed.id))["status"] == "unsubscribed"
+    fetcher.fetch_feed.assert_not_awaited()
+    assert (await ingestion_health.check_ingestion(context))["inactive_sources"] == 1
+    user = User(email="resume@example.org", name="Reader", is_active=True)
+    db_session.add(user)
+    await db_session.flush()
+    db_session.add(Subscription(user_id=user.id, feed_id=feed.id))
+    await db_session.commit()
+    assert (await fetcher.fetch_all_feeds(context))["feeds_queued"] == 1
+    report = await ingestion_health.check_ingestion(context)
+    assert report["subscribed"] == 1 and report["fresh_success"] == 0

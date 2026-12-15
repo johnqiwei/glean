@@ -45,13 +45,17 @@ async def fetch_feed_task(ctx: dict[str, Any], feed_id: str) -> dict[str, str | 
     async with get_session_context() as session:
         try:
             # Get feed from database
-            stmt = select(Feed).where(Feed.id == feed_id)
+            stmt = select(Feed, Feed.subscriptions.any()).where(Feed.id == feed_id)
             result = await session.execute(stmt)
-            feed = result.scalar_one_or_none()
+            row = result.first()
 
-            if not feed:
+            if not row:
                 logger.error("Feed not found", extra={"feed_id": feed_id})
                 return {"status": "error", "message": "Feed not found"}
+
+            feed, subscribed = row
+            if not subscribed:
+                return {"status": "unsubscribed", "new_entries": 0}
 
             logger.info("Fetching feed", extra={"feed_id": feed_id, "url": feed.url})
 
@@ -282,6 +286,7 @@ async def fetch_all_feeds(ctx: dict[str, Any]) -> dict[str, int]:
         now = datetime.now(UTC)
         stmt = select(Feed).where(
             Feed.status == FeedStatus.ACTIVE,
+            Feed.subscriptions.any(),
             (Feed.next_fetch_at.is_(None)) | (Feed.next_fetch_at <= now),
         )
         result = await session.execute(stmt)

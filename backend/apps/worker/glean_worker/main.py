@@ -25,6 +25,7 @@ from .tasks import (
     embedding_rebuild,
     embedding_worker,
     feed_fetcher,
+    ingestion_health,
     preference_worker,
     subscription_cleanup,
 )
@@ -150,6 +151,7 @@ def get_oss_cron_jobs() -> list[CronJob]:
         # Feed fetch (every 15 minutes)
         cron(feed_fetcher.scheduled_fetch, minute={0, 15, 30, 45}),
         cron(embedding_worker.recover_pending_embeddings, minute={7, 22, 37, 52}),
+        cron(ingestion_health.check_ingestion, minute={10, 25, 40, 55}),
         # Read-later cleanup (hourly at minute 0)
         cron(cleanup.scheduled_cleanup, minute=0),
         # Scheduled daily news digest (hourly)
